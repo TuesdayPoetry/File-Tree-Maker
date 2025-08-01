@@ -1,0 +1,413 @@
+import os
+import re
+import zipfile
+from natsort import natsorted
+from collections import defaultdict
+
+# IMPORTANT: Ensure this is from fpdf2 (pip install fpdf2), not the old "pyfpdf"
+from fpdf import FPDF
+
+# Global variable to remember the user's sequence-listing choice (condensed or all).
+list_all_files = None
+
+
+def main():
+    """
+    Main entry point using a while True loop for repeated scans.
+    The user can type 'q', 'quit', or 'exit' to break out.
+    """
+    global list_all_files
+
+    print("Welcome to the File Tree Maker!")
+    print("Type 'q' (or 'quit', 'exit') at any time to exit.\n")
+
+    while True:
+        root_directory = input("Enter the directory path to create a file tree: ").strip()
+        if root_directory.lower() in ["q", "quit", "exit"]:
+            print("Exiting script.")
+            break
+
+        if not root_directory:
+            # If user just presses Enter without typing a path
+            print("No path entered. Please try again or type 'q' to quit.")
+            continue
+
+        if not os.path.exists(root_directory):
+            print("Error: The provided path does not exist. Please try again.")
+            continue
+
+        # Only ask for condensed/all files once
+        if list_all_files is None:
+            try:
+                list_choice = input(
+                    "Do you want to list image sequences in condensed format? (y/n): "
+                ).strip().lower()
+                if list_choice == "y":
+                    list_all_files = False
+                elif list_choice == "n":
+                    list_all_files = True
+                else:
+                    print("Invalid input. Defaulting to listing all files individually.")
+                    list_all_files = True
+            except Exception as e:
+                print(f"An error occurred while reading your choice: {e}")
+                print("Defaulting to listing all files.")
+                list_all_files = True
+
+        try:
+            # 1) Build text version
+            txt_output_lines = []
+            print(f"\n--- Building file_list.txt ---\n{root_directory}/\n")
+            list_directory_as_tree_txt(
+                root_directory, 
+                indent="  ", 
+                output_lines=txt_output_lines, 
+                list_all_files=list_all_files
+            )
+
+            # 2) Build PDF version lines (box-drawing chars), but DO NOT print the message yet
+            pdf_output_lines = []
+            list_directory_as_tree_pdf(
+                root_directory,
+                prefix="",
+                pdf_output_lines=pdf_output_lines,
+                list_all_files=list_all_files,
+                is_root=True
+            )
+
+            # 3) Write the text file
+            output_file = get_output_file(root_directory)
+            with open(output_file, "w", encoding="utf-8") as f:
+                f.write("\n".join(txt_output_lines))
+
+            # 4) Adjust indentation (remove first 2 spaces)
+            adjust_indentation_in_file(output_file) 
+            # This prints: "Indentation adjusted in: ..."
+
+            # 5) Now print the PDF-building message
+            print(f"\n--- Building PDF File Tree ---")
+
+            # 6) Create the PDF
+            create_pdf(pdf_output_lines, root_directory)
+
+            print(f"\nDone! File tree saved to:\n{output_file}\n")
+
+        except Exception as e:
+            print(f"An unexpected error occurred while processing '{root_directory}': {e}")
+
+
+# ------------------------------------------------------------------------------
+#                               TEXT VERSION
+# ------------------------------------------------------------------------------
+def list_directory_as_tree_txt(root_path, indent, output_lines, list_all_files):
+    """
+    Recursively list directory structure using simple indentation in TEXT lines.
+    Skips hidden files and .DS_Store, handles image sequences & zip logic,
+    storing lines in `output_lines`.
+    """
+    try:
+        entries = natsorted(os.listdir(root_path))
+    except FileNotFoundError:
+        print("Error: Directory not found. Please check the path.")
+        return
+
+    dirs, files = [], []
+    for entry in entries:
+        if should_skip(entry):
+            continue
+        full_path = os.path.join(root_path, entry)
+        if os.path.isdir(full_path):
+            dirs.append(entry)
+        else:
+            files.append(entry)
+
+    # List directories first
+    for directory in dirs:
+        line = f"{indent}{directory}/"
+        print(line)
+        output_lines.append(line)
+        list_directory_as_tree_txt(
+            os.path.join(root_path, directory),
+            indent + "  ",
+            output_lines,
+            list_all_files
+        )
+
+    # List files
+    if list_all_files:
+        list_all_files_func_txt(files, indent, output_lines, root_path)
+    else:
+        format_image_sequences_txt(files, indent, output_lines, root_path)
+
+
+def format_image_sequences_txt(files, indent, output_lines, root_path):
+    """Condensed listing of image sequences for the TEXT version."""
+    frame_sequences = defaultdict(list)
+    pattern = re.compile(r"(.*?)(\d{4})\.(\w+)$")  # e.g. file.0001.exr
+
+    other_files = []
+
+    for filename in files:
+        match = pattern.match(filename)
+        if match:
+            base, frame, ext = match.groups()
+            frame_sequences[(base, ext)].append(filename)
+        else:
+            other_files.append(filename)
+
+    for (base, ext), frames in frame_sequences.items():
+        if len(frames) > 1:
+            seq_line = f"{indent}{base}[image sequence].{ext}"
+            print(seq_line)
+            output_lines.append(seq_line)
+        else:
+            other_files.extend(frames)
+
+    for filename in natsorted(other_files):
+        list_file_or_zip_txt(filename, indent, output_lines, root_path)
+
+
+def list_all_files_func_txt(files, indent, output_lines, root_path):
+    """List every file (no sequence grouping) for the TEXT version."""
+    for filename in natsorted(files):
+        list_file_or_zip_txt(filename, indent, output_lines, root_path)
+
+
+def list_file_or_zip_txt(filename, indent, output_lines, root_path):
+    """Check if it's a zip; if so, list contents. Otherwise just list filename (TEXT)."""
+    full_path = os.path.join(root_path, filename)
+    if filename.lower().endswith(".zip"):
+        try:
+            with zipfile.ZipFile(full_path, 'r') as zip_file:
+                zip_line = f"{indent}{filename} [ZIP Contents]:"
+                print(zip_line)
+                output_lines.append(zip_line)
+                for zip_info in zip_file.infolist():
+                    inside_line = f"{indent}  {zip_info.filename}"
+                    print(inside_line)
+                    output_lines.append(inside_line)
+        except zipfile.BadZipFile:
+            bad_line = f"{indent}{filename} [Corrupted ZIP]"
+            print(bad_line)
+            output_lines.append(bad_line)
+    else:
+        file_line = f"{indent}{filename}"
+        print(file_line)
+        output_lines.append(file_line)
+
+
+# ------------------------------------------------------------------------------
+#                               PDF VERSION
+# ------------------------------------------------------------------------------
+def list_directory_as_tree_pdf(root_path, prefix, pdf_output_lines, list_all_files, is_root=False):
+    """
+    Recursively list directory structure for the PDF version, using box-drawing
+    characters (├─, └─, │, etc.) to build a traditional ASCII tree.
+    """
+    # if is_root:
+    #     pdf_output_lines.append(root_path + "/")
+
+    try:
+        entries = natsorted(os.listdir(root_path))
+    except FileNotFoundError:
+        return
+
+    dirs, files = [], []
+    for entry in entries:
+        if should_skip(entry):
+            continue
+        full_path = os.path.join(root_path, entry)
+        if os.path.isdir(full_path):
+            dirs.append(entry)
+        else:
+            files.append(entry)
+
+    combined = []
+    # Directories first
+    for d in dirs:
+        combined.append(("dir", d))
+
+    # Files or sequences
+    if list_all_files:
+        for f in natsorted(files):
+            combined.append(("file", f))
+    else:
+        combined += group_image_sequences_for_pdf(files)
+
+    for i, (item_type, name_or_data) in enumerate(combined):
+        last_item = (i == len(combined) - 1)
+        branch_char = "└─ " if last_item else "├─ "
+
+        if item_type == "dir":
+            directory = name_or_data
+            line = prefix + branch_char + directory + "/"
+            pdf_output_lines.append(line)
+
+            new_prefix = prefix + ("   " if last_item else "│  ")
+            sub_path = os.path.join(root_path, directory)
+            list_directory_as_tree_pdf(
+                sub_path,
+                prefix=new_prefix,
+                pdf_output_lines=pdf_output_lines,
+                list_all_files=list_all_files,
+                is_root=False
+            )
+
+        elif item_type == "file":
+            filename = name_or_data
+            full_path = os.path.join(root_path, filename)
+            if filename.lower().endswith(".zip"):
+                try:
+                    with zipfile.ZipFile(full_path, 'r') as zf:
+                        zip_line = prefix + branch_char + filename + " [ZIP Contents]:"
+                        pdf_output_lines.append(zip_line)
+
+                        zip_prefix = prefix + ("   " if last_item else "│  ")
+                        sub_infolist = zf.infolist()
+                        for j, zip_info in enumerate(sub_infolist):
+                            z_last = (j == len(sub_infolist) - 1)
+                            z_branch = "└─ " if z_last else "├─ "
+                            pdf_output_lines.append(
+                                zip_prefix + z_branch + zip_info.filename
+                            )
+                except zipfile.BadZipFile:
+                    bad_line = prefix + branch_char + filename + " [Corrupted ZIP]"
+                    pdf_output_lines.append(bad_line)
+            else:
+                line = prefix + branch_char + filename
+                pdf_output_lines.append(line)
+
+        elif item_type == "sequence":
+            base, ext = name_or_data
+            seq_line = prefix + branch_char + f"{base}[image sequence].{ext}"
+            pdf_output_lines.append(seq_line)
+
+
+def group_image_sequences_for_pdf(files):
+    """
+    Similar to 'format_image_sequences_txt' logic, but returns a list of
+    ("sequence", (base, ext)) or ("file", filename).
+    """
+    frame_sequences = defaultdict(list)
+    pattern = re.compile(r"(.*?)(\d{4})\.(\w+)$")
+
+    other_files = []
+
+    for filename in files:
+        match = pattern.match(filename)
+        if match:
+            base, frame, ext = match.groups()
+            frame_sequences[(base, ext)].append(filename)
+        else:
+            other_files.append(filename)
+
+    combined_items = []
+    for (base, ext), frames in frame_sequences.items():
+        if len(frames) > 1:
+            combined_items.append(("sequence", (base, ext)))
+        else:
+            combined_items.append(("file", frames[0]))
+
+    for f in natsorted(other_files):
+        combined_items.append(("file", f))
+
+    return combined_items
+
+
+# ------------------------------------------------------------------------------
+#                      HELPER FUNCTIONS
+# ------------------------------------------------------------------------------
+def should_skip(entry):
+    """
+    Return True if 'entry' should be skipped (hidden, special, or output files).
+    """
+    if entry.startswith("."):
+        return True
+    if entry in (".DS_Store", "file_list.txt", "file_list.pdf", "file_tree.pdf", "Thumbs.db"):
+        return True
+    return False
+
+def get_output_file(root_directory):
+    """Return the path to 'file_list.txt' in the root directory."""
+    return os.path.join(root_directory, "file_list.txt")
+
+def adjust_indentation_in_file(output_file):
+    """Remove the first 2 spaces from each line of the text file (optional)."""
+    if not os.path.isfile(output_file):
+        return
+    try:
+        with open(output_file, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+        adjusted_lines = []
+        for line in lines:
+            if line.startswith("  "):
+                adjusted_lines.append(line[2:])
+            else:
+                adjusted_lines.append(line)
+
+        with open(output_file, "w", encoding="utf-8") as f:
+            f.writelines(adjusted_lines)
+    except Exception as e:
+        print(f"\nError adjusting indentation in {output_file}: {e}")
+
+
+def create_pdf(pdf_output_lines, root_directory):
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=5)
+    pdf.add_page()
+
+    font_name = "CourierNew"
+    fallback_font = "Courier"
+    use_box_chars = True
+
+    # Try to load bundled Unicode font
+    try:
+        font_path = r"T:\ArtistTemp\aprest\cour.ttf"
+        if not os.path.exists(font_path):
+            raise FileNotFoundError("Bundled font not found")
+        font_name = "CourierNew"
+        pdf.add_font(font_name, "", font_path, uni=True)
+        pdf.set_font(font_name, "", 8)
+        pdf.subsetting = False
+
+    except Exception as e:
+        print(f"Could not load bundled font: {e}")
+        print("Falling back to built-in Courier (box characters will be stripped).")
+        font_name = fallback_font
+        pdf.set_font(font_name, "", 8)
+        use_box_chars = False
+
+    # Title
+    root_name = os.path.basename(os.path.normpath(root_directory))
+    pdf.set_font(font_name, "", 10)
+    pdf.cell(0, 10, f"File Tree: {root_name}", ln=1, align="C")
+    pdf.ln(4)
+
+    # Content
+    pdf.set_font(font_name, "", 8)
+    max_width = 190
+    line_height = 3.5
+
+    for line in pdf_output_lines:
+        if not use_box_chars:
+            line = (
+                line.replace("├─", "+--")
+                    .replace("└─", "`--")
+                    .replace("│", "|")
+            )
+        pdf.multi_cell(max_width, line_height, line)
+        pdf.ln(1)
+
+    # Save
+    pdf_file = os.path.join(root_directory, "file_tree.pdf")
+    pdf.output(pdf_file)
+    print(f"PDF created at: {pdf_file}")
+
+
+# ------------------------------------------------------------------------------
+#                             EXECUTE
+# ------------------------------------------------------------------------------
+if __name__ == "__main__":
+    main()
+
